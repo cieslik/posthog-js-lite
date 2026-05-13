@@ -339,6 +339,48 @@ describe('PostHog Node.js', () => {
       )
       warnSpy.mockRestore()
     })
+
+    it('captureImmediate awaits the HTTP request before resolving (regression for #58394)', async () => {
+      // Repro for the AWS Lambda / Cloudflare Workers event-drop bug: the
+      // promise chain inside `captureImmediate` was not returning the
+      // inner `_capture(...)` promise, so `await captureImmediate()`
+      // resolved before the fetch landed and short-lived runtimes
+      // froze the container.
+      let resolveFetch: ((value: unknown) => void) | undefined
+      const fetchInFlight = new Promise((resolve) => {
+        resolveFetch = resolve
+      })
+      let fetchSawRequest = false
+      mockedFetch.mockImplementationOnce((async () => {
+        fetchSawRequest = true
+        await fetchInFlight
+        return {
+          status: 200,
+          text: () => Promise.resolve('ok'),
+          json: () => Promise.resolve({ status: 'ok' }),
+        } as any
+      }) as any)
+
+      const captureDone = posthog
+        .captureImmediate({ distinctId: 'lambda-test', event: 'regression_event' })
+        .then(() => 'resolved')
+
+      // Let microtasks + pending timers drain. The SDK initiates fetch
+      // asynchronously through the flag-enrichment promise chain — we need
+      // to give that chain a tick before asserting fetch was called.
+      jest.runOnlyPendingTimers()
+      await waitForPromises()
+      expect(fetchSawRequest).toBe(true)
+
+      // The fetch promise is still pending (we control it via `resolveFetch`).
+      // `captureImmediate` must NOT have resolved yet — that's the regression.
+      const winner = await Promise.race([captureDone, Promise.resolve('still-pending')])
+      expect(winner).toBe('still-pending')
+
+      // Unblock the fetch — captureImmediate must now resolve.
+      resolveFetch?.(undefined)
+      await expect(captureDone).resolves.toBe('resolved')
+    })
   })
 
   describe('shutdown', () => {

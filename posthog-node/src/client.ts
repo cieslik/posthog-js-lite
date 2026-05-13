@@ -221,8 +221,16 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
         return {}
       })
       .then((additionalProperties) => {
-        // No matter what - capture the event
-        _capture({ ...additionalProperties, ...properties, $groups: groups })
+        // No matter what - capture the event. Returning the promise is
+        // required so that the outer `await capturePromise` actually waits
+        // for the HTTP request initiated inside `_capture` /
+        // `captureStatelessImmediate` / `sendImmediate`. Without the
+        // `return`, this `.then` resolves as soon as the flag-enrichment
+        // chain finishes — the HTTP send is fire-and-forget, and short-
+        // lived runtimes (AWS Lambda, Cloudflare Workers, Vercel functions
+        // without `waitUntil`) freeze the container before the request
+        // lands, dropping the event silently.
+        return _capture({ ...additionalProperties, ...properties, $groups: groups })
       })
 
     await capturePromise
